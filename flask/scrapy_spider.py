@@ -103,6 +103,9 @@ from twisted.internet import reactor
 from scrapy.utils.log import configure_logging
 import re
 import json
+import shared
+
+
 
 
 class IndeedItem(scrapy.Item):
@@ -118,14 +121,17 @@ class IndeedItem(scrapy.Item):
 
 class MySpider(scrapy.Spider):
     name = 'myspider'
+    
     custom_settings = {
-        'FEEDS': {'data/%(name)s_%(time)s.json': {'format': 'json',}}
+        'FEEDS': {f'data/26.json': {'format': 'json',}}
     }
 
-    def __init__(self, keyword='software engineer', location='California', *args, **kwargs):
+    def __init__(self, keyword='software engineer', location='California', job_id=None, *args, **kwargs):
         super(MySpider, self).__init__(*args, **kwargs)
         self.keyword = keyword
         self.location = location
+        self.job_id = job_id
+
 
     def start_requests(self):
         indeed_jobs_url = self.get_indeed_search_url(self.keyword, self.location)
