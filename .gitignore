@@ -1,2 +1,9 @@
-./ssh
-./ssh.pub
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+.pytest_cache/
+instance/
+data/
+output*.json

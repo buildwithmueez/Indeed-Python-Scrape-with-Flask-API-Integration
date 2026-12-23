@@ -1,122 +1,52 @@
-# Indeed Job Scraper with Flask API
+# Indeed scraper with a Flask API
 
-A Scrapy-based Indeed job scraper wrapped in a small Flask REST API. Send a keyword and a location to the API, it scrapes matching Indeed listings, stores the results as JSON in MySQL, and lets you fetch them back by job ID.
-
-## What it does
-
-1. `POST /jobcreate` with a `keyword` and `location`.
-2. The API creates a row in a MySQL `jobs` table and launches a Scrapy spider in a separate process.
-3. The spider searches Indeed, paginates through result pages (10 jobs per page, capped at about 50 results), and opens each job page.
-4. For each job it extracts the fields below and writes them to `data/<job_id>.json`.
-5. The JSON is saved into the job's `json_data` column, and the job is marked `completed`.
-6. `POST /jobget` with a `jobid` returns the job's status and scraped data.
-
-Requests to Indeed go through the [ScrapeOps](https://scrapeops.io) proxy to get around blocking.
-
-### Scraped fields
-
-| Field | Description |
-|---|---|
-| `position` | Rank within the search results page |
-| `jobkey` | Indeed's unique job ID |
-| `company` | Employer name |
-| `jobDescription` | Sanitized job description (HTML) |
-| `salary` | Salary range, when listed |
-| `benefits` | List of benefits |
-| `location` | Job location(s) |
-| `jobType` | Full-time, part-time, etc. |
-
-## Project structure
+Start an Indeed search over HTTP, let it crawl in the background, and fetch the listings by job ID. Built with Scrapy, Flask and MySQL.
 
 ```
-flask/                              Main Flask API + Scrapy integration (latest version)
-  api.py                            Flask app, /jobcreate and /jobget endpoints
-  scrapy_spider.py                  Scrapy spider (MySpider)
-  pipeline.py                       Experimental MySQL pipeline (unused)
-indeed_python_scrapy_scraper/       Standalone Scrapy project (run without Flask)
-  indeed/spiders/                   indeed_search and indeed_jobs spiders
-  indeed/settings.py                Scrapy + ScrapeOps config
-api.py, main.py                     Earlier iterations of the Flask + Scrapy combo
-migrations/                         Flask-Migrate / Alembic migrations for the jobs table
-cmd.py, cmd.sh                      Helpers for running the spider from the command line
-data/, output.json                  Sample scraped output
+POST /jobcreate ──> row in MySQL (started) ──> crawl in its own process
+                                                   │  Indeed, through ScrapeOps
+POST /jobget    <── status + listings      <───────┘  completed | failed
 ```
 
-## Requirements
+## Design notes
 
-- Python 3.8+
-- MySQL running locally
-- A [ScrapeOps](https://scrapeops.io) API key (free tier works, limited to 1 concurrent request)
+- **Each crawl is a separate process.** Scrapy runs on Twisted, whose reactor can't be restarted, so a second crawl inside the Flask process would fail. A process per crawl avoids that, and a crash can't take the API down.
+- **Read the embedded JSON where possible.** Indeed ships its search results as JSON inside a script tag. That changes less often than the page's generated CSS classes. Salary, job type and benefits still come from CSS selectors.
+- **"Finished" doesn't mean "worked".** A blocked page still ends the crawl normally. A job is marked `completed` only if at least one search page was parsed.
 
 ## Setup
 
-```bash
-git clone https://github.com/buildwithmueez/Indeed-Python-Scrape-with-Flask-API-Integration.git
-cd Indeed-Python-Scrape-with-Flask-API-Integration/flask
+You need Python 3.10+, MySQL and a [ScrapeOps](https://scrapeops.io) API key.
 
-python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
+```bash
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env            # add your ScrapeOps key and database URL
+mysql -u root -e "CREATE DATABASE indeed_scraper"
+flask --app indeed_scraper.app db upgrade
+flask --app indeed_scraper.app run
 ```
 
-Note: `flask/requirements.txt` is UTF-16 encoded. If pip complains, re-save it as UTF-8 first.
-
-### Database
-
-Create the database (default connection is `mysql://root@localhost:3306/flask_scrapper_jobs`, set in `flask/api.py`):
-
-```sql
-CREATE DATABASE flask_scrapper_jobs;
-```
-
-Then create the tables from the repo root:
-
-```bash
-export FLASK_APP=flask/api.py       # Windows PowerShell: $env:FLASK_APP = '.\flask\api.py'
-flask db upgrade
-```
-
-### ScrapeOps key
-
-Add your own ScrapeOps API key to the spider and settings (see the security note below, and ideally load it from an environment variable instead of hardcoding it).
-
-## Running
-
-```bash
-cd flask
-python api.py
-```
-
-The API starts on `http://127.0.0.1:5000`.
+| Variable | Default | |
+|---|---|---|
+| `SCRAPEOPS_API_KEY` | none | Required |
+| `DATABASE_URL` | local MySQL, `indeed_scraper` | Any SQLAlchemy URL; SQLite works for a quick try |
+| `MAX_RESULTS` | `50` | Limits how many search pages are crawled |
 
 ## API
 
-### `POST /jobcreate`
-
-Starts a scrape and waits for it to finish.
+**`POST /jobcreate`** returns `202` straight away.
 
 ```bash
-curl -X POST http://127.0.0.1:5000/jobcreate \
-  -H "Content-Type: application/json" \
+curl -X POST localhost:5000/jobcreate -H 'Content-Type: application/json' \
   -d '{"keyword": "python developer", "location": "New York"}'
+# {"job_id": 1, "status": "success"}
 ```
 
-`keyword` defaults to `software engineer` and `location` to `California`.
-
-```json
-{
-  "status": "success",
-  "job_id": 1,
-  "message": "Scraping job data for keyword: python developer in location: New York started. Job entry added to the database."
-}
-```
-
-### `POST /jobget`
+**`POST /jobget`** returns the status, plus the listings once the job is `completed`.
 
 ```bash
-curl -X POST http://127.0.0.1:5000/jobget \
-  -H "Content-Type: application/json" \
-  -d '{"jobid": 1}'
+curl -X POST localhost:5000/jobget -H 'Content-Type: application/json' -d '{"jobid": 1}'
 ```
 
 ```json
@@ -127,25 +57,51 @@ curl -X POST http://127.0.0.1:5000/jobget \
     "keyword": "python developer",
     "location": "New York",
     "status": "completed",
-    "json_data": [ { "jobkey": ["..."], "salary": ["..."], "benefits": ["..."] } ]
+    "json_data": [
+      {
+        "position": 0,
+        "jobkey": "3c5dda19ff87d5b3",
+        "jobTitle": "Python Developer",
+        "company": "Example Co",
+        "location": ["New York, NY"],
+        "salary": "$1,200 - $1,700 a week",
+        "jobType": ["Full-time"],
+        "benefits": ["401(k)", "Health insurance"],
+        "jobDescription": "<div>…</div>"
+      }
+    ]
   }
 }
 ```
 
-Job statuses: `started`, `completed`, `failed`.
-
-## Running the spider without Flask
+To run the spider without the API or a database, export `SCRAPEOPS_API_KEY` and use Scrapy directly:
 
 ```bash
-cd indeed_python_scrapy_scraper
-scrapy crawl indeed_jobs -o output.json -a keyword="C++" -a location="New York"
+scrapy runspider indeed_scraper/spider.py -a keyword="C++" -a location="New York" -O output.json
 ```
 
-## Known limitations
+## Layout
 
-- `/jobcreate` is synchronous. The request blocks until the scrape finishes, so long scrapes can time out. A task queue (Celery/RQ) would fix this.
-- Results are capped at about 50 jobs per search.
-- Scrapy's Twisted reactor can't be restarted, so each crawl runs in its own subprocess.
-- CSS class selectors (e.g. `css-775knl`) are auto-generated by Indeed and break regularly. Some fields (`jobTitle`, `salary` vs `jobType`) may be empty or overlap in the sample output.
-- `flask/pipeline.py` is a leftover from a tutorial (quotes schema) and isn't wired in.
-- Database credentials are hardcoded (`root`, no password) for local development only.
+```
+indeed_scraper/
+  app.py       Flask app and endpoints
+  runner.py    runs one crawl and stores the outcome
+  spider.py    search pages, job pages, parsing
+  models.py    the jobs table
+migrations/    Alembic migrations
+tests/         run against a local fake Indeed; no key needed
+```
+
+Run the tests with `pip install -r requirements-dev.txt && pytest`.
+
+## Limitations
+
+- Written against Indeed's pages as of January 2024. The parser is tested on fixtures, not on the live site, so expect to update the CSS selectors in `spider.py`.
+- There is no queue: every `/jobcreate` starts a crawl immediately. Add a worker queue before exposing this to real traffic.
+- If a crawl process is killed, its job stays `started`.
+- The API has no authentication. Keep it on a private network.
+- Check Indeed's terms before you run this.
+
+## Credits
+
+Built by [Mueez](https://github.com/buildwithmueez) and Ejaz Ahmad. The crawl approach started from the [ScrapeOps Indeed tutorial](https://github.com/python-scrapy-playbook/indeed-python-scrapy-scraper).
